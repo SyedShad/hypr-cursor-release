@@ -1,0 +1,312 @@
+#!/usr/bin/python3
+"""Choose the key that frees the mouse from a game. Part of hypr-cursor-release."""
+# SPDX-License-Identifier: MIT
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, GLib, Gtk
+except (ImportError, ValueError):
+    sys.exit("This needs GTK 4, libadwaita and PyGObject. On Arch: python-gobject gtk4 libadwaita")
+
+APP_ID = "io.github.syedshad.HyprCursorRelease"  # hypr-cursor-release.lua looks for this
+TITLE = "Game Cursor Release"
+RECORDING_TITLE = "Press a key"  # and for this, so that it can tell when a key is being recorded
+DESCRIPTION = "Free game cursor"
+CONF = Path(GLib.get_user_config_dir()) / "hypr/hypr-cursor-release.conf"
+DEFAULT_KEY = "Alt_L"
+
+# Modifiers are saved by position, so "Alt_L" is the key labelled Alt even if
+# the keyboard is set up to swap Alt and Super.
+MODIFIER_CODES = {
+    37: "Control_L", 50: "Shift_L", 62: "Shift_R", 64: "Alt_L",
+    105: "Control_R", 108: "Alt_R", 133: "Super_L", 134: "Super_R",
+}
+LOCK_CODES = {66: "Caps Lock", 77: "Num Lock"}
+MASKS = {"SHIFT": 1, "CTRL": 4, "ALT": 8, "SUPER": 64}
+KEYSYM_MODS = {"Shift": "SHIFT", "Control": "CTRL", "Alt": "ALT", "Meta": "ALT", "Super": "SUPER"}
+
+CSS = """
+.keycap { font-size: 22px; font-weight: 700; padding: 14px 22px; border-radius: 10px;
+          background: @card_bg_color; border: 1px solid alpha(currentColor, 0.18);
+          border-bottom-width: 4px; }
+.recorder { padding: 26px; border-radius: 14px; }
+.recording { outline: 2px solid @accent_color; outline-offset: -2px; }
+"""
+
+
+def hyprctl(*args):
+    try:
+        return subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def hyprctl_json(*args):
+    try:
+        return json.loads(hyprctl("-j", *args))
+    except ValueError:
+        return None
+
+
+def load():
+    settings = {"key": DEFAULT_KEY, "mode": "hold"}
+    try:
+        for line in CONF.read_text().splitlines():
+            name, _, value = line.partition("=")
+            if value.strip():
+                settings[name.strip()] = value.strip()
+    except OSError:
+        pass
+    return settings
+
+
+def save(settings):
+    CONF.parent.mkdir(parents=True, exist_ok=True)
+    target = CONF.resolve()  # keep a symlinked dotfile a symlink
+    temp = target.with_name(target.name + ".new")
+    temp.write_text("# Saved by the hypr-cursor-release settings app.\n"
+                    f"key = {settings['key']}\nmode = {settings['mode']}\n")
+    os.replace(temp, target)
+
+
+def split_key(key):
+    *mods, last = [part for part in re.split(r"[\s+]+", key) if part]
+    return [m.upper() for m in mods], last
+
+
+def must_hold(key):
+    """Keys that type or are held in normal use can't be a toggle. Same rule as the Lua module."""
+    mods, last = split_key(key)
+    if {"SUPER", "CTRL", "CONTROL", "ALT"} & set(mods):
+        return False
+    return not re.fullmatch(r"(?i)F\d+", last) and not last.startswith("XF86")
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title=TITLE, default_width=440, default_height=400)
+        self.settings = load()
+        self.recording = False
+        self.held = []       # modifier keycodes that are down
+        self.modifiers = []  # every modifier pressed in this recording
+        options = hyprctl_json("getoption", "input:kb_options") or {}
+        self.swapped = any(o in options.get("str", "") for o in ("altwin:swap_alt_win", "altwin:swap_lalt_lwin"))
+
+        self.keys = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+        self.hint = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER, css_classes=["dim-label"])
+        inside = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        inside.append(self.keys)
+        inside.append(self.hint)
+        self.recorder = Gtk.Button(child=inside, css_classes=["card", "recorder"])
+        self.recorder.connect("clicked", lambda _: self.stop() if self.recording else self.start())
+
+        self.toggle = Adw.SwitchRow(title="Press once instead of holding")
+        self.toggle.connect("notify::active", self.on_toggle)
+        group = Adw.PreferencesGroup()
+        group.add(self.toggle)
+
+        self.reset = Gtk.Button(label="Use the Alt key", halign=Gtk.Align.CENTER, css_classes=["pill"])
+        self.reset.connect("clicked", lambda _: self.apply(DEFAULT_KEY, "hold"))
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20,
+                      margin_top=20, margin_bottom=20, margin_start=20, margin_end=20)
+        for child in (self.recorder, group, self.reset):
+            box.append(child)
+        self.toasts = Adw.ToastOverlay(child=Gtk.ScrolledWindow(
+            child=Adw.Clamp(child=box, maximum_size=480, valign=Gtk.Align.CENTER),  # tiling stretches windows
+            hscrollbar_policy=Gtk.PolicyType.NEVER))
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_press)
+        keys.connect("key-released", self.on_release)
+        self.add_controller(keys)
+        self.connect("notify::is-active", lambda *_: self.is_active() or self.stop())
+        self.set_focus(self.recorder)
+        self.show_settings()
+
+    # What the window shows
+
+    def labels(self, key):
+        """The key as printed on the keyboard."""
+        mods, last = split_key(key)
+        swap = {"ALT": "SUPER", "SUPER": "ALT"} if self.swapped else {}
+        names = [swap.get(m, m).capitalize() for m in mods]
+        code = re.fullmatch(r"code:(\d+)", last)
+        if code:
+            names.append(LOCK_CODES.get(int(code[1]), f"Key {code[1]}"))
+        elif last in MODIFIER_CODES.values():
+            name, side = last.split("_")
+            names.append(("Left " if side == "L" else "Right ") + {"Control": "Ctrl"}.get(name, name))
+        else:
+            value = Gdk.keyval_from_name(last if len(last) > 1 else last.lower())
+            names.append(Gtk.accelerator_get_label(value, 0) if value != Gdk.KEY_VoidSymbol else last)
+        return names
+
+    def show_keys(self, names):
+        while child := self.keys.get_first_child():
+            self.keys.remove(child)
+        for name in names:
+            self.keys.append(Gtk.Label(label=name, css_classes=["keycap"]))
+
+    def show_settings(self):
+        key, only_hold = self.settings["key"], must_hold(self.settings["key"])
+        toggling = self.settings["mode"] == "toggle" and not only_hold
+        self.show_keys(self.labels(key))
+        self.hint.set_label("Click to change")
+        self.recorder.remove_css_class("recording")
+        self.updating = True
+        self.toggle.set_active(toggling)
+        self.updating = False
+        self.toggle.set_sensitive(not only_hold)
+        if only_hold:
+            self.toggle.set_subtitle("Needs a combination or a function key")
+        elif toggling:
+            self.toggle.set_subtitle("Press again to return to the game")
+        else:
+            self.toggle.set_subtitle("Now: free while held")
+        self.reset.set_visible((key, toggling) != (DEFAULT_KEY, False))
+
+    # Recording a new key
+
+    def start(self):
+        self.recording, self.held, self.modifiers = True, [], []
+        # Otherwise Hyprland would act on shortcuts instead of passing them on.
+        self.get_surface().inhibit_system_shortcuts(None)
+        self.set_title(RECORDING_TITLE)
+        self.show_keys(["…"])
+        self.hint.set_label("Press a key or a combination. Esc cancels.")
+        self.recorder.add_css_class("recording")
+
+    def stop(self):
+        if self.recording:
+            self.recording = False
+            self.get_surface().restore_system_shortcuts()
+            self.set_title(TITLE)
+            self.show_settings()
+
+    def base_name(self, keycode):
+        """The key's name without modifiers, which is how Hyprland matches it."""
+        ok, keys, values = self.get_display().map_keycode(keycode)
+        for key, value in zip(keys or [], values or []):
+            if key.group == 0 and key.level == 0:
+                return Gdk.keyval_name(value) or ""
+        return ""
+
+    def on_press(self, _controller, value, keycode, _state):
+        if not self.recording:
+            return False
+        if keycode in MODIFIER_CODES:
+            if keycode not in self.held:
+                self.held.append(keycode)
+                self.modifiers.append(keycode)
+            return True
+        if value == Gdk.KEY_Escape and not self.held:
+            self.stop()
+            return True
+        name = f"code:{keycode}" if keycode in LOCK_CODES else self.base_name(keycode)
+        if not name:
+            return True
+        used = {KEYSYM_MODS.get(self.base_name(c).split("_")[0]) for c in self.held}
+        mods = [m for m in ("SUPER", "CTRL", "ALT", "SHIFT") if m in used]
+        self.finish(" + ".join([*mods, name.upper() if len(name) == 1 else name]))
+        return True
+
+    def on_release(self, _controller, _value, keycode, _state):
+        if not self.recording or keycode not in self.held:
+            return
+        self.held.remove(keycode)
+        if self.held:
+            return
+        if len(self.modifiers) == 1:
+            self.finish(MODIFIER_CODES[keycode])
+        else:
+            self.modifiers = []
+            self.hint.set_label("Add another key, or press just one of those.")
+
+    def finish(self, key):
+        self.stop()
+        other = self.conflict(key)
+        if not other:
+            self.apply(key, self.settings["mode"])
+            return
+        dialog = Adw.AlertDialog(heading="Already in use", body=f"{' + '.join(self.labels(key))} is used by “{other}”.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("use", "Use Anyway")
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", lambda _, answer: answer == "use" and self.apply(key, self.settings["mode"]))
+        dialog.present(self)
+
+    def conflict(self, key):
+        """The description of another shortcut on the same key, if there is one."""
+        mods, last = split_key(key)
+        mask = sum(MASKS[m] for m in mods)
+        names = {last.lower()}
+        alone = not mods and last in MODIFIER_CODES.values()
+        if alone:
+            code = next(c for c, n in MODIFIER_CODES.items() if n == last)
+            names = {f"code:{code}", self.base_name(code).lower()}
+        for bind in hyprctl_json("binds") or []:
+            if (bind.get("key", "").lower() in names and (alone or bind.get("modmask") == mask)
+                    and not bind.get("submap") and not bind.get("description", "").startswith(DESCRIPTION)):
+                return bind.get("description") or "another shortcut"
+        return None
+
+    # Saving
+
+    def on_toggle(self, row, _):
+        if not self.updating:
+            self.apply(self.settings["key"], "toggle" if row.get_active() else "hold")
+
+    def apply(self, key, mode):
+        self.settings.update(key=key, mode="hold" if must_hold(key) else mode)
+        try:
+            save(self.settings)
+        except OSError as error:
+            self.toasts.add_toast(Adw.Toast(title=f"Couldn’t save: {error.strerror}"))
+            return
+        self.show_settings()
+        hyprctl("reload")
+        GLib.timeout_add(500, self.confirm)
+
+    def confirm(self):
+        """Say so if Hyprland didn't pick the key up."""
+        binds = hyprctl_json("binds")
+        if binds is None:
+            text = "Saved, but Hyprland isn’t running"
+        elif any(b.get("description", "").startswith(DESCRIPTION) for b in binds):
+            text = "Saved"
+        else:
+            text = "Saved, but your Hyprland config doesn’t load it"
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=2))
+        return GLib.SOURCE_REMOVE
+
+
+class App(Adw.Application):
+    def __init__(self):
+        GLib.set_prgname(APP_ID)  # the window's class, even without a session bus
+        super().__init__(application_id=APP_ID)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_activate(self):
+        (self.get_active_window() or Window(self)).present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

@@ -1,6 +1,7 @@
 // Simulated keyboard and mouse for the tests. Stays attached and reads commands
 // from stdin, because removing a mouse makes Hyprland drop the pointer lock.
 //   move DX DY STEPS | click | chord KEYCODE [super] [shift]
+//   down KEYCODE MODS | up KEYCODE MODS   (MODS: modifier mask held afterwards)
 #define _GNU_SOURCE
 #include <stdbool.h>
 #include <stdio.h>
@@ -93,6 +94,10 @@ int main(void) {
             }
         } else if (sscanf(line, "chord %d", &a) == 1) {
             chord(display, k, a, strstr(line, "super"), strstr(line, "shift"));
+        } else if (sscanf(line, "down %d %d", &a, &b) == 2 || sscanf(line, "up %d %d", &a, &b) == 2) {
+            zwp_virtual_keyboard_v1_key(k, now(), a, line[0] == 'd');
+            zwp_virtual_keyboard_v1_modifiers(k, b, 0, 0, 0);
+            wl_display_roundtrip(display);
         }
         puts("done");
         fflush(stdout);

@@ -3,7 +3,8 @@
 
 Runs Hyprland inside headless Sway with four virtual monitors, so it never
 touches the desktop you run it from. Needs hyprland, sway, wayland-protocols,
-cairo and libxkbcommon. Run tests/build.sh first.
+cairo and libxkbcommon, plus python-gobject, gtk4 and libadwaita for the
+settings app and desktop-file-utils. Run tests/build.sh first.
 """
 import json
 import os
@@ -27,17 +28,21 @@ MONITORS = {
     "WAYLAND-1": ("1280x720@60", "860x1080"),  # below; Hyprland's nested output
 }
 NO_FOLLOW = "no_follow_mouse"
+SETTINGS_APP = "io.github.syedshad.HyprCursorRelease"
 
 
 class Session:
-    def __init__(self, setup='{ key = "SUPER + R" }'):
+    def __init__(self, setup='{ key = "SUPER + R", mode = "toggle" }', settings=None, extra=""):
         self.procs = []
         # Hyprland's socket path has a length limit, so keep this short.
         self.run = Path(os.environ["XDG_RUNTIME_DIR"]) / "hcr"
         shutil.rmtree(self.run, ignore_errors=True)
         self.run.mkdir(mode=0o700)
-        self.conf = self.run / "conf"
-        self.conf.mkdir()
+        self.conf = self.run / "config/hypr"
+        self.conf.mkdir(parents=True)
+        self.settings = self.conf / "hypr-cursor-release.conf"
+        if settings:
+            self.settings.write_text(settings)
         shutil.copy(MODULE, self.conf)
         monitors = "".join(
             f'hl.monitor({{ output = "{n}", mode = "{m}", position = "{p}", scale = 1 }})\n'
@@ -46,9 +51,9 @@ class Session:
 hl.config({
   misc = { disable_hyprland_logo = true, disable_splash_rendering = true },
   animations = { enabled = false },
-  input = { follow_mouse = 1 },
+  input = { follow_mouse = 1, repeat_delay = 250 },
 })
-cursor_release = require("hypr-cursor-release").setup(""" + setup + ")\n")
+cursor_release = require("hypr-cursor-release").setup(""" + setup + ")\n" + extra)
         (self.run / "sway.conf").write_text("xwayland disable\ndefault_border none\n")
         # A copy, because file capabilities on the installed sway block LD_PRELOAD.
         shutil.copyfile(shutil.which("sway"), self.run / "sway")
@@ -56,7 +61,7 @@ cursor_release = require("hypr-cursor-release").setup(""" + setup + ")\n")
 
         drop = ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE")
         self.env = {k: v for k, v in os.environ.items() if k not in drop}
-        self.env.update(XDG_RUNTIME_DIR=str(self.run), DBUS_SESSION_BUS_ADDRESS="disabled:",
+        self.env.update(XDG_RUNTIME_DIR=str(self.run), XDG_CONFIG_HOME=str(self.conf.parent), DBUS_SESSION_BUS_ADDRESS="disabled:",
                         HYPRLAND_NO_SD_VARS="1", HYPRLAND_NO_CRASHREPORTER="1")
         self.spawn([self.run / "sway", "--unsupported-gpu", "-c", self.run / "sway.conf"], "sway.log",
                    WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", LD_PRELOAD=str(BUILD / "shim.so"))
@@ -114,6 +119,14 @@ cursor_release = require("hypr-cursor-release").setup(""" + setup + ")\n")
 
     def press(self):
         self.input("chord", 19, "super")  # KEY_R
+
+    def hold(self, key=56, mask=8):  # KEY_LEFTALT
+        self.input("down", key, mask)
+        time.sleep(0.35)
+
+    def let_go(self, key=56, mask=0):
+        self.input("up", key, mask)
+        time.sleep(0.1)
 
     def open(self, mode, cls, label, monitor):
         self.lua(f'hl.dsp.focus({{ monitor = "{monitor}" }})')
@@ -223,6 +236,114 @@ def test_main():
         s.close()
 
 
+def test_hold():
+    print("Holding Alt, the default")
+    s = Session("", extra='hl.bind("ALT + K", function() pressed = true end)\n')
+    try:
+        check("config loads", s.ctl("configerrors") in ("", "no errors"), s.ctl("configerrors"))
+        s.open("app", "chat", "CHAT", "WAYLAND-1")
+        s.open("app", "music", "MUSIC", "LEFT")
+        s.focus("chat")
+        before = s.cursor
+        s.hold()
+        s.let_go()
+        check("holding Alt outside a game does nothing", s.active == "chat" and s.cursor == before, (s.active, s.cursor))
+
+        s.open("game", "gamescope", "GAME", "GAME")
+        for name, dx, dy, steps in (("LEFT", -10, 0, 120), ("RIGHT", 10, 0, 120), ("WAYLAND-1", 0, 10, 80)):
+            enter_from_below(s)
+            check("game has the mouse", s.locked())
+            s.hold()
+            check("holding Alt frees it in the middle of the game", not s.locked() and s.cursor == CENTRE, s.cursor)
+            s.input("move", dx, dy, steps)
+            check(f"real movement reaches {name}", s.on() == name, s.cursor)
+            where = s.cursor
+            s.let_go()
+            check("letting go there leaves the pointer there",
+                  s.cursor == where and not s.locked() and not s.marked(), (s.cursor, s.active))
+            s.focus("gamescope")
+
+        s.hold()
+        s.input("move", 5, 0, 20)
+        s.let_go()
+        check("letting go over the game returns to it", s.locked() and s.active == "gamescope" and not s.marked(), s.active)
+
+        s.hold()
+        s.input("move", -10, 0, 120)
+        s.let_go()
+        s.hold()
+        s.input("move", 10, 0, 240)
+        check("holding again crosses the game", s.on() == "RIGHT" and not s.locked(), s.cursor)
+        s.let_go()
+        s.input("move", -10, 0, 60)
+        check("moving back onto the game returns to it", s.locked() and s.active == "gamescope", s.active)
+
+        s.input("down", 56, 8)
+        s.input("down", 37, 8)  # KEY_K, before the hold delay
+        s.input("up", 37, 8)
+        time.sleep(0.4)
+        check("a quick Alt shortcut runs and the game keeps the mouse",
+              s.locked() and s.ctl("repl", "return tostring(pressed)") == "true", s.ctl("repl", "return tostring(pressed)"))
+        s.let_go()
+        s.input("down", 17, 0)  # KEY_W, walking
+        s.hold()
+        check("works while another key is held", not s.locked())
+        s.let_go()
+        s.input("up", 17, 0)
+        check("and returns", s.locked())
+        s.hold()
+        s.input("down", 37, 8)
+        s.input("up", 37, 8)
+        s.let_go()
+        check("letting go still returns after another key", s.locked() and not s.marked())
+    finally:
+        s.close()
+
+
+def test_hold_keys():
+    print("Other keys")
+    for label, setup, extra, settings, key, mask in (
+        ("swapped Alt and Super: the key labelled Alt", "", 'hl.config({ input = { kb_options = "altwin:swap_alt_win" } })', None, 56, 64),
+        ("a function key", '{ key = "F9" }', "", None, 67, 0),
+        ("Caps Lock by code", '{ key = "code:66" }', "", None, 58, 0),
+        ("a letter on its own", '{ key = "G" }', "", None, 34, 0),
+        ("saved settings win", '{ key = "F9" }', "", "key = F8\nmode = hold\n", 66, 0),
+    ):
+        # Input options must be set before setup() reads them.
+        s = Session(setup, settings=settings, extra="")
+        try:
+            if extra:
+                conf = s.conf / "hyprland.lua"
+                conf.write_text(extra + "\n" + conf.read_text())
+                s.ctl("reload")
+                time.sleep(1)
+            s.open("app", "chat", "CHAT", "LEFT")
+            s.open("game", "gamescope", "GAME", "GAME")
+            had = s.locked()
+            s.hold(key, mask)
+            check(label + " frees the mouse", had and not s.locked() and s.cursor == CENTRE, (had, s.cursor))
+            s.let_go(key)
+            check(label + " returns", s.locked())
+        finally:
+            s.close()
+
+
+def test_hold_combination():
+    print("Holding a combination")
+    s = Session('{ key = "SUPER + R" }')
+    try:
+        s.open("app", "chat", "CHAT", "LEFT")
+        s.open("game", "gamescope", "GAME", "GAME")
+        s.input("down", 125, 64)
+        s.hold(19, 64)
+        check("Super + R frees the mouse", not s.locked())
+        s.input("up", 125, 0)
+        s.let_go(19)
+        check("letting go in either order returns", s.locked())
+    finally:
+        s.close()
+
+
 def test_empty_monitors():
     print("With nothing open on the other monitors")
     s = Session()
@@ -241,7 +362,7 @@ def test_empty_monitors():
 
 def test_second_game():
     print("With a second game open, and a custom game pattern")
-    s = Session('{ key = "SUPER + SHIFT + R", games = { "^othergame$" } }')
+    s = Session('{ key = "SUPER + SHIFT + R", mode = "toggle", games = { "^othergame$" } }')
     try:
         s.open("app", "chat", "CHAT", "LEFT")
         s.open("game", "othergame", "GAME 2", "RIGHT")
@@ -255,56 +376,123 @@ def test_second_game():
         s.close()
 
 
+def test_settings_app():
+    print("The settings app")
+    s = Session("", extra='hl.bind("SUPER + B", function() browser = true end, { description = "Browser" })\n')
+
+    def saved():
+        lines = s.settings.read_text().splitlines()[1:] if s.settings.exists() else []
+        return tuple(l.split(" = ")[1] for l in lines)
+
+    def record(*chord):
+        s.input("chord", 28)  # KEY_ENTER on the focused key button
+        time.sleep(0.3)
+        s.input("chord", *chord)
+        time.sleep(1)
+
+    try:
+        s.open("app", "chat", "CHAT", "LEFT")
+        s.open("game", "gamescope", "GAME", "GAME")
+        s.lua('hl.dsp.focus({ monitor = "WAYLAND-1" })')
+        s.spawn([HERE.parent / "hypr-cursor-release-settings"], "settings.log", GDK_BACKEND="wayland")
+        s.wait(lambda: s.window(SETTINGS_APP), "the settings app")
+        s.focus(SETTINGS_APP)
+        time.sleep(1)
+
+        record(66)  # KEY_F8
+        check("records a single key", saved() == ("F8", "hold"), saved())
+        s.focus("gamescope")
+        s.hold(66, 0)
+        check("which works straight away", not s.locked())
+        s.let_go(66)
+        check("and returns", s.locked())
+
+        s.focus(SETTINGS_APP)
+        record(19, "super")
+        check("records a combination", saved() == ("SUPER + R", "hold"), saved())
+        record(48, "super")  # KEY_B
+        check("asks before reusing another shortcut, without running it",
+              saved()[0] == "SUPER + R" and s.ctl("repl", "return tostring(browser)") == "nil", saved())
+        s.input("chord", 1)  # KEY_ESC closes the question
+        time.sleep(0.5)
+        record(1)
+        check("Escape cancels recording", saved()[0] == "SUPER + R", saved())
+
+        s.input("chord", 15)  # KEY_TAB to the switch
+        s.input("chord", 28)
+        time.sleep(1)
+        check("switches to pressing once", saved() == ("SUPER + R", "toggle"), saved())
+        s.focus("gamescope")
+        s.press()
+        check("which frees the mouse", not s.locked() and s.cursor == CENTRE, s.cursor)
+        s.press()
+        check("and returns when pressed again", s.locked())
+
+        s.focus(SETTINGS_APP)
+        s.input("chord", 15, "shift")
+        record(20, "super", "shift")  # KEY_T, while its own toggle is bound
+        check("records over its own toggle", saved() == ("SUPER + SHIFT + T", "toggle"), saved())
+        record(56)  # KEY_LEFTALT
+        check("records a modifier alone, as hold", saved() == ("Alt_L", "hold"), saved())
+        log = [l for l in (s.run / "settings.log").read_text().splitlines() if l and "session bus" not in l]
+        check("logs no errors", not log, log)
+    finally:
+        s.close()
+
+
 def test_install():
     print("Installing and uninstalling")
     s = Session()
     home = s.run / "home"
-    hypr = home / "hypr"
+    hypr = home / ".config/hypr"
     hypr.mkdir(parents=True)
     config = hypr / "hyprland.lua"
     module = hypr / MODULE.name
+    env = {k: v for k, v in s.env.items() if not k.startswith("XDG_DATA") and k != "XDG_CONFIG_HOME"}
+    env["HOME"] = str(home)
 
     def run(script, *args):
-        return subprocess.run([HERE.parent / script, *args], env={**s.env, "XDG_CONFIG_HOME": str(home)},
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        return subprocess.run([HERE.parent / script, *args], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=30)
 
-    def lines():
-        return [l for l in config.read_text().splitlines() if "hypr-cursor-release" in l]
+    def installed():
+        return sorted(p.name for p in home.rglob("*") if p.is_file() and (
+            "HyprCursorRelease" in p.name or p.name.startswith("hypr-cursor-release")))
 
     try:
         r = run("install.sh")
-        check("refuses without a Lua config", r.returncode == 1 and not module.exists(), r.stderr)
+        check("refuses without a Lua config", r.returncode == 1 and not installed(), r.stderr)
 
         original = "hl.config({ misc = { disable_hyprland_logo = true } })\n"
         real = home / "dotfiles.lua"
         real.write_text(original)
         config.symlink_to(real)
         r = run("install.sh")
-        check("installs", r.returncode == 0 and module.exists() and len(lines()) == 1, r.stderr)
+        check("installs the module and the app", r.returncode == 0 and len(installed()) == 4, (r.stderr, installed()))
+        check("adds one line", config.read_text().startswith(original) and config.read_text().count("\n") == 2)
         check("keeps a symlinked config", config.is_symlink())
         check("saves the previous config", any(b.read_text() == original for b in hypr.glob("*.bak-*")))
+        entry = next(home.rglob("*.desktop"))
+        r = subprocess.run(["desktop-file-validate", entry], capture_output=True, text=True)
+        check("the launcher entry is valid and points at the app",
+              r.returncode == 0 and f'Exec="{home}/.local/bin/hypr-cursor-release-settings"' in entry.read_text(), r.stdout)
 
-        r = run("install.sh", "--key", "SUPER + SHIFT + G")
-        check("changes the key without a second line", len(lines()) == 1 and "SUPER + SHIFT + G" in lines()[0], lines())
-        run("install.sh")
-        check("an update keeps the chosen key", len(lines()) == 1 and "SUPER + SHIFT + G" in lines()[0], lines())
-        r = run("install.sh", "--key", 'R" })')
-        check("rejects an unsafe key", r.returncode == 1 and "SUPER + SHIFT + G" in lines()[0], r.stderr)
-
-        s.ctl("eval", 'hl.bind("SUPER + B", hl.dsp.window.close(), { description = "Close it" })')
-        r = run("install.sh", "--key", "super + b")
-        check("stops when the key is taken", r.returncode == 1 and "Close it" in r.stderr, r.stderr)
-        r = run("install.sh", "--key", "SUPER + B", "--force")
-        check("--force overrides that", r.returncode == 0, r.stderr)
+        settings = hypr / "hypr-cursor-release.conf"
+        settings.write_text("key = F8\nmode = hold\n")
+        before = config.read_text()
+        r = run("install.sh")
+        check("updating keeps the config and the chosen key",
+              r.returncode == 0 and config.read_text() == before and "F8" in settings.read_text(), r.stderr)
 
         r = run("uninstall.sh")
         check("uninstall restores the config", r.returncode == 0 and config.read_text() == original, r.stderr)
-        check("uninstall removes the module", not module.exists())
+        check("uninstall removes every file", not installed(), installed())
 
         broken = original + 'error("mine")\n'
         real.write_text(broken)
         r = run("install.sh")
-        check("undoes the change if Hyprland rejects the config", r.returncode == 1 and config.read_text() == broken, r.stderr)
+        check("undoes the change if Hyprland rejects the config",
+              r.returncode == 1 and config.read_text() == broken and not installed(), r.stderr)
 
         real.write_text(original + 'require("hypr-cursor-release").setup()\n')
         module.write_text(MODULE.read_text())
@@ -317,7 +505,7 @@ def test_install():
 if __name__ == "__main__":
     if not (BUILD / "standin").exists():
         sys.exit("Run tests/build.sh first.")
-    for test in (test_main, test_empty_monitors, test_second_game, test_install):
+    for test in (test_hold, test_hold_keys, test_hold_combination, test_main, test_empty_monitors, test_second_game, test_settings_app, test_install):
         test()
     print(f"{failures} failed" if failures else "All passed")
     sys.exit(bool(failures))

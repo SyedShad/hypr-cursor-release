@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Game Cursor Release
+Comment=Choose the key that frees the mouse from a game
+Exec=hypr-cursor-release-settings
+Icon=io.github.syedshad.HyprCursorRelease
+Categories=Settings;
+Keywords=mouse;cursor;game;unlock;hyprland;

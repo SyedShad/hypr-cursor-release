@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Remove hypr-cursor-release from your Hyprland config.
+# Remove hypr-cursor-release, its settings app and its settings.
 set -euo pipefail
 
 name=hypr-cursor-release
+app=io.github.syedshad.HyprCursorRelease
+data=${XDG_DATA_HOME:-$HOME/.local/share}
 dir=${XDG_CONFIG_HOME:-$HOME/.config}/hypr
 config=$dir/hyprland.lua
 marker="-- added by $name"
@@ -21,6 +23,7 @@ if [[ -d $dir ]] && grep -RqF --include='*.lua' --exclude="$name.lua" "require(\
   exit 1
 fi
 
-rm -f "$dir/$name.lua"
+rm -f "$dir/$name.lua" "$dir/$name.conf" "$HOME/.local/bin/$name-settings" \
+  "$data/applications/$app.desktop" "$data/icons/hicolor/scalable/apps/$app.svg"
 hyprctl reload >/dev/null 2>&1 || true
 echo "Uninstalled."
