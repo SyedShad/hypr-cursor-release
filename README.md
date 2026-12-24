@@ -33,7 +33,7 @@ cd hypr-cursor-release
 ```
 
 The installer adds one line to `hyprland.lua`, saves a backup next to it, and undoes the change if
-Hyprland rejects the config. It installs for your user only and doesn't need root.
+Hyprland can't load it. It installs for your user only and doesn't need root.
 
 **Update:** run `git pull`, then `./install.sh`. Your key is kept.
 

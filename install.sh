@@ -25,11 +25,14 @@ if ! grep -qF -- "$marker" "$config"; then
   [[ -z $(tail -c1 "$config") ]] || echo >>"$config"
   echo "require(\"$name\").setup() $marker" >>"$config"
 
-  if command -v Hyprland >/dev/null && ! check=$(Hyprland --verify-config -c "$config" 2>&1); then
+  # Only errors about this module count. The offline check knows nothing about
+  # plugins, so it also rejects working configs that set plugin options.
+  check=$(Hyprland --verify-config -c "$config" 2>&1 | sed -n '/Config parsing result/,$p' || true)
+  if [[ $check == *"$name"* ]]; then
     cat "$backup" >"$config"
     rm -f "$dir/$name.lua"
-    echo "$check" | sed -n '/Config parsing result/,$p' >&2
-    fail "Hyprland rejected the config, so the change was undone. If the errors above are not about $name, fix them first."
+    echo "$check" >&2
+    fail "Hyprland couldn't load $name, so the change was undone."
   fi
   echo "Added one line to $config (previous version: $backup)"
 fi

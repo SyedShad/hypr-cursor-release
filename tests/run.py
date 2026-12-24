@@ -488,11 +488,19 @@ def test_install():
         check("uninstall restores the config", r.returncode == 0 and config.read_text() == original, r.stderr)
         check("uninstall removes every file", not installed(), installed())
 
-        broken = original + 'error("mine")\n'
+        broken = original + "hl.get_windows = nil\nhl.on = nil\n"
         real.write_text(broken)
         r = run("install.sh")
-        check("undoes the change if Hyprland rejects the config",
+        check("undoes the change if Hyprland can't load it",
               r.returncode == 1 and config.read_text() == broken and not installed(), r.stderr)
+
+        plugin = original + 'hl.window_rule({ match = { class = "x" }, ["someplugin:option"] = true })\n'
+        real.write_text(plugin)
+        r = run("install.sh")
+        check("installs next to options the offline check doesn't know",
+              r.returncode == 0 and len(installed()) == 4, r.stderr)
+        run("uninstall.sh")
+        check("and uninstalls", config.read_text() == plugin and not installed(), installed())
 
         real.write_text(original + 'require("hypr-cursor-release").setup()\n')
         module.write_text(MODULE.read_text())
